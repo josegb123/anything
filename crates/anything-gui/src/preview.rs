@@ -72,12 +72,10 @@ struct Key {
     options: SearchOptions,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TextSource {
     Indexed,
-    ZipTree,
-    Mp4Meta,
-    EpubMeta,
+    Extra(String),
 }
 
 struct Job {
@@ -222,14 +220,16 @@ impl PreviewPane {
         let worker = {
             let (engine, ctx) = (engine.clone(), ctx.clone());
             Latest::spawn("preview", move |job: Job| {
-                let (preview, note) = match job.source {
+                let (preview, note) = match &job.source {
                     TextSource::Indexed => (
                         engine.preview(&job.plan, job.key.id, MAX_TEXT_BYTES, MAX_MATCHES),
                         None,
                     ),
-                    TextSource::ZipTree => {
-                        match anything_core::preview_data::zip_tree_text(&job.path) {
-                            Ok(text) => (
+                    TextSource::Extra(ext) => {
+                        let result = anything_core::preview_data::previewer_for_ext(ext)
+                            .and_then(|p| p.text(&job.path));
+                        match result {
+                            Some(Ok(text)) => (
                                 Some(Preview {
                                     text,
                                     highlights: Vec::new(),
@@ -238,35 +238,8 @@ impl PreviewPane {
                                 }),
                                 None,
                             ),
-                            Err(_) => (None, Some("Could not read archive contents.")),
-                        }
-                    }
-                    TextSource::Mp4Meta => {
-                        match anything_core::preview_data::mp4_metadata_text(&job.path) {
-                            Ok(text) => (
-                                Some(Preview {
-                                    text,
-                                    highlights: Vec::new(),
-                                    truncated: false,
-                                    page_starts: Vec::new(),
-                                }),
-                                None,
-                            ),
-                            Err(_) => (None, Some("Could not read media metadata.")),
-                        }
-                    }
-                    TextSource::EpubMeta => {
-                        match anything_core::preview_data::epub_metadata_text(&job.path) {
-                            Ok(text) => (
-                                Some(Preview {
-                                    text,
-                                    highlights: Vec::new(),
-                                    truncated: false,
-                                    page_starts: Vec::new(),
-                                }),
-                                None,
-                            ),
-                            Err(_) => (None, Some("Could not read EPUB metadata.")),
+                            Some(Err(_)) => (None, Some("Could not read preview data.")),
+                            None => (None, Some("No preview available for this file type.")),
                         }
                     }
                 };
@@ -347,15 +320,15 @@ impl PreviewPane {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let special = special_text_source(&ext);
+        let extra = anything_core::preview_data::previewer_for_ext(&ext).filter(|p| p.has_text());
         self.body = if row.info.is_dir {
             Body::Note("Folder")
-        } else if let Some(source) = special {
+        } else if extra.is_some() {
             self.worker.submit(Job {
                 key: key.clone(),
                 plan: set.results.plan.clone(),
                 path: PathBuf::from(&row.path),
-                source,
+                source: TextSource::Extra(ext.clone()),
             });
             Body::Loading
         } else {
@@ -972,10 +945,7 @@ fn paged_kind(row: &RowInfo) -> Option<bool> {
         return Some(true);
     }
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "epub" | "cbz" => Some(true),
-        _ => None,
-    }
+    anything_core::preview_data::previewer_for_ext(&ext).and_then(|p| p.has_cover().then_some(true))
 }
 
 /// Two widths in pixels that one drawing serves.
@@ -1088,15 +1058,6 @@ fn current_spot(marks: &Marks, current: usize) -> Option<usize> {
         .map(|(index, _)| index)
         .collect();
     places.get(nth).or(places.last()).copied()
-}
-
-fn special_text_source(ext: &str) -> Option<TextSource> {
-    match ext {
-        "zip" => Some(TextSource::ZipTree),
-        "epub" => Some(TextSource::EpubMeta),
-        "mp4" | "m4v" | "mov" | "3gp" | "3g2" | "m4a" | "m4b" => Some(TextSource::Mp4Meta),
-        _ => None,
-    }
 }
 
 fn archive_note(ext: &str) -> Option<&'static str> {
@@ -1380,12 +1341,13 @@ mod tests {
 
     #[test]
     fn special_sources_cover_requested_formats() {
-        assert_eq!(special_text_source("zip"), Some(TextSource::ZipTree));
-        assert_eq!(special_text_source("epub"), Some(TextSource::EpubMeta));
-        assert_eq!(special_text_source("mp4"), Some(TextSource::Mp4Meta));
-        assert_eq!(special_text_source("m4a"), Some(TextSource::Mp4Meta));
-        assert_eq!(special_text_source("png"), None);
-        assert_eq!(archive_note("cbr").is_some(), true);
-        assert_eq!(archive_note("7z").is_some(), true);
+        assert!(anything_core::preview_data::previewer_for_ext("zip").is_some_and(|p| p.has_text()));
+        assert!(anything_core::preview_data::previewer_for_ext("epub")
+            .is_some_and(|p| p.has_text() && p.has_cover()));
+        assert!(anything_core::preview_data::previewer_for_ext("mp4").is_some_and(|p| p.has_text()));
+        assert!(anything_core::preview_data::previewer_for_ext("m4a").is_some_and(|p| p.has_text()));
+        assert!(anything_core::preview_data::previewer_for_ext("png").is_none());
+        assert!(archive_note("cbr").is_some());
+        assert!(archive_note("7z").is_some());
     }
 }

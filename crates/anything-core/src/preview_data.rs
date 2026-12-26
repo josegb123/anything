@@ -261,17 +261,19 @@ pub fn epub_metadata_and_cover(path: &Path) -> Result<(EpubMeta, Option<String>)
         .ok_or_else(|| "EPUB package document is missing".to_string())?;
     let opf = bytes_to_text(opf_bytes);
 
-    let mut meta = EpubMeta::default();
-    meta.title = tag_texts(&opf, "title").into_iter().next();
-    meta.creators = tag_texts(&opf, "creator");
-    meta.language = tag_texts(&opf, "language").into_iter().next();
-    meta.publisher = tag_texts(&opf, "publisher").into_iter().next();
-    meta.date = tag_texts(&opf, "date").into_iter().next();
-    meta.identifier = tag_texts(&opf, "identifier").into_iter().next();
-    meta.description = tag_texts(&opf, "description")
-        .into_iter()
-        .next()
-        .map(|d| truncate_chars(&d, 600));
+    let mut meta = EpubMeta {
+        title: tag_texts(&opf, "title").into_iter().next(),
+        creators: tag_texts(&opf, "creator"),
+        language: tag_texts(&opf, "language").into_iter().next(),
+        publisher: tag_texts(&opf, "publisher").into_iter().next(),
+        date: tag_texts(&opf, "date").into_iter().next(),
+        identifier: tag_texts(&opf, "identifier").into_iter().next(),
+        description: tag_texts(&opf, "description")
+            .into_iter()
+            .next()
+            .map(|d| truncate_chars(&d, 600)),
+        cover_href: None,
+    };
 
     let cover_id = meta_property(&opf, "cover").or_else(|| attr_value(&opf, "cover"));
     let mut cover_href = None;
@@ -344,7 +346,7 @@ fn manifest_href_by_property(opf: &str, prop: &str) -> Option<String> {
     None
 }
 
-pub fn epub_cover_bytes(path: &Path) -> Result<Option<(Vec<u8>, String)>, String> {
+pub fn epub_cover_bytes(path: &Path) -> CoverPreview {
     let (_meta, cover) = epub_metadata_and_cover(path)?;
     let Some(cover) = cover else {
         return Ok(None);
@@ -357,7 +359,7 @@ pub fn epub_cover_bytes(path: &Path) -> Result<Option<(Vec<u8>, String)>, String
     Ok(bytes.map(|b| (b, cover)))
 }
 
-pub fn epub_metadata_text(path: &Path) -> Result<String, String> {
+pub fn epub_metadata_text(path: &Path) -> TextPreview {
     let (meta, cover) = epub_metadata_and_cover(path)?;
     let mut out = String::new();
     if let Some(t) = &meta.title {
@@ -411,7 +413,7 @@ struct ZipEntryInfo {
     is_dir: bool,
 }
 
-pub fn zip_tree_text(path: &Path) -> Result<String, String> {
+pub fn zip_tree_text(path: &Path) -> TextPreview {
     let mut zip = open_zip(path)?;
     let mut entries: Vec<ZipEntryInfo> = Vec::new();
     let limit = zip.len().min(MAX_ARCHIVE_ENTRIES_SCAN);
@@ -453,7 +455,7 @@ pub fn zip_tree_text(path: &Path) -> Result<String, String> {
             is_dir,
         });
     }
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.sort_by_key(|a| a.name.to_lowercase());
     let mut out = String::new();
     let total = entries.len();
     let mut shown = 0usize;
@@ -532,7 +534,7 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-pub fn cbz_cover_bytes(path: &Path) -> Result<Option<(Vec<u8>, String)>, String> {
+pub fn cbz_cover_bytes(path: &Path) -> CoverPreview {
     let mut zip = open_zip(path)?;
     let mut names: Vec<String> = Vec::new();
     let limit = zip.len().min(MAX_ARCHIVE_ENTRIES_SCAN);
@@ -568,7 +570,7 @@ pub fn cbz_cover_bytes(path: &Path) -> Result<Option<(Vec<u8>, String)>, String>
         }
         names.push(name);
     }
-    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.sort_by_key(|a| a.to_lowercase());
     let Some(name) = names.into_iter().next() else {
         return Ok(None);
     };
@@ -576,7 +578,7 @@ pub fn cbz_cover_bytes(path: &Path) -> Result<Option<(Vec<u8>, String)>, String>
     Ok(bytes.map(|b| (b, name)))
 }
 
-pub fn mp4_metadata_text(path: &Path) -> Result<String, String> {
+pub fn mp4_metadata_text(path: &Path) -> TextPreview {
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     let mut out = Vec::new();
@@ -969,4 +971,92 @@ mod tests {
         let text = zip_tree_text(&zip_path).unwrap();
         assert!(text.contains("safe.txt"));
     }
+}
+
+pub type TextPreview = Result<String, String>;
+pub type CoverPreview = Result<Option<(Vec<u8>, String)>, String>;
+
+pub trait Previewer: Sync {
+    fn extensions(&self) -> &'static [&'static str];
+    fn has_text(&self) -> bool {
+        false
+    }
+    fn has_cover(&self) -> bool {
+        false
+    }
+    fn text(&self, _path: &Path) -> Option<TextPreview> {
+        None
+    }
+    fn cover(&self, _path: &Path) -> Option<CoverPreview> {
+        None
+    }
+}
+
+struct EpubPreviewer;
+impl Previewer for EpubPreviewer {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["epub"]
+    }
+    fn has_text(&self) -> bool {
+        true
+    }
+    fn has_cover(&self) -> bool {
+        true
+    }
+    fn text(&self, path: &Path) -> Option<Result<String, String>> {
+        Some(epub_metadata_text(path))
+    }
+    fn cover(&self, path: &Path) -> Option<Result<Option<(Vec<u8>, String)>, String>> {
+        Some(epub_cover_bytes(path))
+    }
+}
+
+struct CbzPreviewer;
+impl Previewer for CbzPreviewer {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["cbz"]
+    }
+    fn has_cover(&self) -> bool {
+        true
+    }
+    fn cover(&self, path: &Path) -> Option<Result<Option<(Vec<u8>, String)>, String>> {
+        Some(cbz_cover_bytes(path))
+    }
+}
+
+struct ZipPreviewer;
+impl Previewer for ZipPreviewer {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["zip"]
+    }
+    fn has_text(&self) -> bool {
+        true
+    }
+    fn text(&self, path: &Path) -> Option<Result<String, String>> {
+        Some(zip_tree_text(path))
+    }
+}
+
+struct Mp4Previewer;
+impl Previewer for Mp4Previewer {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["mp4", "m4v", "mov", "3gp", "3g2", "m4a", "m4b"]
+    }
+    fn has_text(&self) -> bool {
+        true
+    }
+    fn text(&self, path: &Path) -> Option<Result<String, String>> {
+        Some(mp4_metadata_text(path))
+    }
+}
+
+static PREVIEWERS: &[&dyn Previewer] =
+    &[&EpubPreviewer, &CbzPreviewer, &ZipPreviewer, &Mp4Previewer];
+
+pub fn previewer_for_ext(ext: &str) -> Option<&'static dyn Previewer> {
+    let ext = ext.to_ascii_lowercase();
+    PREVIEWERS
+        .iter()
+        .copied()
+        .find(|p| p.extensions().iter().any(|e| *e == ext))
 }

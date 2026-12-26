@@ -105,31 +105,15 @@ pub fn draw(path: &Path, page: u32, fit: (u32, u32)) -> Result<PageView, Extract
         crate::filetypes::extension_of(path.file_name().and_then(|n| n.to_str()).unwrap_or(""))
             .unwrap_or("")
             .to_ascii_lowercase();
-    match ext.as_str() {
-        "epub" => draw_epub_cover(path, fit),
-        "cbz" => draw_cbz_cover(path, fit),
-        _ => draw_picture(path, page, fit),
+    if let Some(previewer) = crate::preview_data::previewer_for_ext(&ext) {
+        if let Some(result) = previewer.cover(path) {
+            let Some((bytes, _name)) = result.map_err(ExtractError::Parse)? else {
+                return Err(ExtractError::Parse("no preview image found".into()));
+            };
+            return draw_embedded_image(bytes, fit);
+        }
     }
-}
-
-fn draw_epub_cover(path: &Path, fit: (u32, u32)) -> Result<PageView, ExtractError> {
-    let Some((bytes, _name)) =
-        crate::preview_data::epub_cover_bytes(path).map_err(|e| ExtractError::Parse(e))?
-    else {
-        return Err(ExtractError::Parse("no cover image found in EPUB".into()));
-    };
-    draw_embedded_image(bytes, fit)
-}
-
-fn draw_cbz_cover(path: &Path, fit: (u32, u32)) -> Result<PageView, ExtractError> {
-    let Some((bytes, _name)) =
-        crate::preview_data::cbz_cover_bytes(path).map_err(|e| ExtractError::Parse(e))?
-    else {
-        return Err(ExtractError::Parse(
-            "no image found in comic archive".into(),
-        ));
-    };
-    draw_embedded_image(bytes, fit)
+    draw_picture(path, page, fit)
 }
 
 fn draw_embedded_image(bytes: Vec<u8>, fit: (u32, u32)) -> Result<PageView, ExtractError> {
