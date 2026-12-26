@@ -1,16 +1,17 @@
 # What changed
 
-## Unreleased
+## 0.13.1
 
 - **What is cut can be pasted in the file manager**
-  ([#47](https://github.com/prash-p/anything/pull/47)). In 0.13.0 files
+  ([#47](https://github.com/prash-p/anything/pull/47),
+  [#50](https://github.com/prash-p/anything/pull/50)). In 0.13.0 files
   that were cut could only be pasted in Anything itself: the clipboard
   held their paths as text, which a file manager makes nothing of. Now
   they are on the clipboard as files that were cut, and pasting them in
   the file manager moves them:
   - on Windows in Explorer;
-  - on Linux in GNOME Files, Dolphin, Nemo, Thunar and PCManFM, under X11
-    and under Wayland;
+  - on Linux in GNOME Files, Dolphin, Nemo, Thunar and PCManFM (tried
+    with all five under X11, and with Thunar under Wayland);
   - on a Mac in the Finder, which moves what is on the clipboard with
     `Option+Cmd+V` and copies it with `Cmd+V` (a Mac's clipboard does not
     say that files were cut).
