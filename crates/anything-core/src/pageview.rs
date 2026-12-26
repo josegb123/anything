@@ -93,15 +93,94 @@ impl PageView {
 pub fn draw(path: &Path, page: u32, fit: (u32, u32)) -> Result<PageView, ExtractError> {
     let fit = (fit.0.clamp(16, MAX_SIDE), fit.1.clamp(16, MAX_SIDE));
     if picture::is_pdf(path)? {
-        picture::with_pdf(path, |open| {
+        return picture::with_pdf(path, |open| {
             if page >= open.pages {
                 return Err(no_such_page(page));
             }
             draw_pdf_page(open, page, fit)
-        })
+        });
+    }
+    picture::forget_pdf();
+    let ext =
+        crate::filetypes::extension_of(path.file_name().and_then(|n| n.to_str()).unwrap_or(""))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+    match ext.as_str() {
+        "epub" => draw_epub_cover(path, fit),
+        "cbz" => draw_cbz_cover(path, fit),
+        _ => draw_picture(path, page, fit),
+    }
+}
+
+fn draw_epub_cover(path: &Path, fit: (u32, u32)) -> Result<PageView, ExtractError> {
+    let Some((bytes, _name)) =
+        crate::preview_data::epub_cover_bytes(path).map_err(|e| ExtractError::Parse(e))?
+    else {
+        return Err(ExtractError::Parse("no cover image found in EPUB".into()));
+    };
+    draw_embedded_image(bytes, fit)
+}
+
+fn draw_cbz_cover(path: &Path, fit: (u32, u32)) -> Result<PageView, ExtractError> {
+    let Some((bytes, _name)) =
+        crate::preview_data::cbz_cover_bytes(path).map_err(|e| ExtractError::Parse(e))?
+    else {
+        return Err(ExtractError::Parse(
+            "no image found in comic archive".into(),
+        ));
+    };
+    draw_embedded_image(bytes, fit)
+}
+
+fn draw_embedded_image(bytes: Vec<u8>, fit: (u32, u32)) -> Result<PageView, ExtractError> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    reader = reader.with_guessed_format().map_err(ExtractError::Io)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_PIXELS * 4);
+    reader.limits(limits);
+    let image = reader.decode().map_err(image_error)?;
+    let image = if image.color().has_alpha() {
+        let mut rgba = image.into_rgba8();
+        for p in rgba.pixels_mut() {
+            let alpha = p.0[3] as u32;
+            for c in &mut p.0[..3] {
+                *c = ((*c as u32 * alpha + 255 * (255 - alpha)) / 255) as u8;
+            }
+        }
+        image::DynamicImage::ImageRgba8(rgba).into_rgb8()
     } else {
-        picture::forget_pdf();
-        draw_picture(path, page, fit)
+        image.into_rgb8()
+    };
+    let (width, height) = image.dimensions();
+    let scale = (fit.0 as f64 / width as f64)
+        .min(fit.1 as f64 / height as f64)
+        .min((MAX_PIXELS as f64 / (width as f64 * height as f64)).sqrt())
+        .min(1.0);
+    let image = if scale < 1.0 {
+        image::imageops::resize(
+            &image,
+            ((width as f64 * scale).round() as u32).max(1),
+            ((height as f64 * scale).round() as u32).max(1),
+            FilterType::Triangle,
+        )
+    } else {
+        image
+    };
+    Ok(PageView {
+        pages: 1,
+        width: image.width(),
+        height: image.height(),
+        rgb: image.into_raw(),
+        words: PageText::default(),
+    })
+}
+
+fn image_error(e: image::ImageError) -> ExtractError {
+    match e {
+        image::ImageError::IoError(e) => ExtractError::Io(e),
+        other => ExtractError::Parse(other.to_string()),
     }
 }
 

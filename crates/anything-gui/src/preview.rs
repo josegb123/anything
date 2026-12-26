@@ -72,14 +72,25 @@ struct Key {
     options: SearchOptions,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextSource {
+    Indexed,
+    ZipTree,
+    Mp4Meta,
+    EpubMeta,
+}
+
 struct Job {
     key: Key,
     plan: Arc<ContentPlan>,
+    path: PathBuf,
+    source: TextSource,
 }
 
 struct Done {
     key: Key,
     preview: Option<Preview>,
+    note: Option<&'static str>,
 }
 
 struct Loaded {
@@ -211,10 +222,58 @@ impl PreviewPane {
         let worker = {
             let (engine, ctx) = (engine.clone(), ctx.clone());
             Latest::spawn("preview", move |job: Job| {
-                let preview = engine.preview(&job.plan, job.key.id, MAX_TEXT_BYTES, MAX_MATCHES);
+                let (preview, note) = match job.source {
+                    TextSource::Indexed => (
+                        engine.preview(&job.plan, job.key.id, MAX_TEXT_BYTES, MAX_MATCHES),
+                        None,
+                    ),
+                    TextSource::ZipTree => {
+                        match anything_core::preview_data::zip_tree_text(&job.path) {
+                            Ok(text) => (
+                                Some(Preview {
+                                    text,
+                                    highlights: Vec::new(),
+                                    truncated: false,
+                                    page_starts: Vec::new(),
+                                }),
+                                None,
+                            ),
+                            Err(_) => (None, Some("Could not read archive contents.")),
+                        }
+                    }
+                    TextSource::Mp4Meta => {
+                        match anything_core::preview_data::mp4_metadata_text(&job.path) {
+                            Ok(text) => (
+                                Some(Preview {
+                                    text,
+                                    highlights: Vec::new(),
+                                    truncated: false,
+                                    page_starts: Vec::new(),
+                                }),
+                                None,
+                            ),
+                            Err(_) => (None, Some("Could not read media metadata.")),
+                        }
+                    }
+                    TextSource::EpubMeta => {
+                        match anything_core::preview_data::epub_metadata_text(&job.path) {
+                            Ok(text) => (
+                                Some(Preview {
+                                    text,
+                                    highlights: Vec::new(),
+                                    truncated: false,
+                                    page_starts: Vec::new(),
+                                }),
+                                None,
+                            ),
+                            Err(_) => (None, Some("Could not read EPUB metadata.")),
+                        }
+                    }
+                };
                 let _ = tx.send(Done {
                     key: job.key,
                     preview,
+                    note,
                 });
                 ctx.request_repaint();
             })
@@ -281,8 +340,24 @@ impl PreviewPane {
         self.part = 0;
         self.current_match = 0;
         self.scroll_to_match = false;
+        let ext = row
+            .info
+            .name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let special = special_text_source(&ext);
         self.body = if row.info.is_dir {
             Body::Note("Folder")
+        } else if let Some(source) = special {
+            self.worker.submit(Job {
+                key: key.clone(),
+                plan: set.results.plan.clone(),
+                path: PathBuf::from(&row.path),
+                source,
+            });
+            Body::Loading
         } else {
             let picture = row.info.kind == Some(ContentKind::Image);
             match row.info.content {
@@ -291,6 +366,8 @@ impl PreviewPane {
                     self.worker.submit(Job {
                         key: key.clone(),
                         plan: set.results.plan.clone(),
+                        path: PathBuf::from(&row.path),
+                        source: TextSource::Indexed,
                     });
                     Body::Loading
                 }
@@ -304,7 +381,9 @@ impl PreviewPane {
                     "No text could be read from this file. It may be encrypted, damaged, \
                      not a text document, or a scan without legible writing.",
                 ),
-                ContentState::None => Body::Note("The contents of this file type are not indexed."),
+                ContentState::None => archive_note(&ext).map(Body::Note).unwrap_or(Body::Note(
+                    "The contents of this file type are not indexed.",
+                )),
             }
         };
         match (&mut self.paged, paged_kind(&row)) {
@@ -332,7 +411,10 @@ impl PreviewPane {
                 .is_some_and(|row| row.info.content == ContentState::Scanned);
             self.body = match done.preview {
                 None if scan => Body::Note(WAITING_FOR_RECOGNITION),
-                None => Body::Note("The text of this file is not available."),
+                None => Body::Note(
+                    done.note
+                        .unwrap_or("The text of this file is not available."),
+                ),
                 Some(preview) => {
                     let parts = paginate(&preview.text, PART_BYTES);
                     let loaded = Loaded { preview, parts };
@@ -884,9 +966,15 @@ fn paged_kind(row: &RowInfo) -> Option<bool> {
     }
     let name = &row.info.name;
     if filetypes::content_kind_for_name(name) == Some(ContentKind::Pdf) {
-        Some(false)
-    } else {
-        filetypes::is_ocr_image_name(name).then_some(true)
+        return Some(false);
+    }
+    if filetypes::is_ocr_image_name(name) {
+        return Some(true);
+    }
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "epub" | "cbz" => Some(true),
+        _ => None,
     }
 }
 
@@ -1000,6 +1088,27 @@ fn current_spot(marks: &Marks, current: usize) -> Option<usize> {
         .map(|(index, _)| index)
         .collect();
     places.get(nth).or(places.last()).copied()
+}
+
+fn special_text_source(ext: &str) -> Option<TextSource> {
+    match ext {
+        "zip" => Some(TextSource::ZipTree),
+        "epub" => Some(TextSource::EpubMeta),
+        "mp4" | "m4v" | "mov" | "3gp" | "3g2" | "m4a" | "m4b" => Some(TextSource::Mp4Meta),
+        _ => None,
+    }
+}
+
+fn archive_note(ext: &str) -> Option<&'static str> {
+    match ext {
+        "cbz" => Some("Comic book archive (CBZ). The cover is shown when available."),
+        "cbr" => Some(
+            "Comic book archive (CBR/RAR) is not previewed yet (no safe in-process RAR reader).",
+        ),
+        "rar" => Some("RAR archives are not previewed yet (no safe in-process RAR reader)."),
+        "7z" => Some("7z archives are not previewed yet."),
+        _ => None,
+    }
 }
 
 fn describe(row: &RowInfo) -> &'static str {
@@ -1267,5 +1376,16 @@ mod tests {
         assert!(near(1100, 1000));
         assert!(!near(1000, 1300));
         assert!(!near(640, 0));
+    }
+
+    #[test]
+    fn special_sources_cover_requested_formats() {
+        assert_eq!(special_text_source("zip"), Some(TextSource::ZipTree));
+        assert_eq!(special_text_source("epub"), Some(TextSource::EpubMeta));
+        assert_eq!(special_text_source("mp4"), Some(TextSource::Mp4Meta));
+        assert_eq!(special_text_source("m4a"), Some(TextSource::Mp4Meta));
+        assert_eq!(special_text_source("png"), None);
+        assert_eq!(archive_note("cbr").is_some(), true);
+        assert_eq!(archive_note("7z").is_some(), true);
     }
 }
